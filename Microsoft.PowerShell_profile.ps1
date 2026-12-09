@@ -517,6 +517,22 @@ function cpy { Set-Clipboard $args[0] }
 
 function pst { Get-Clipboard }
 
+# agy with Remote Control: make sure the daemon is running, then launch agy with --remote-control.
+function agyrc {
+    $agy = (Get-Command -Name agy -CommandType Application -ErrorAction SilentlyContinue).Source
+    if (-not $agy) {
+        $agy = Join-Path $HOME '.local/bin/agy'
+    }
+    if (-not (Test-Path -LiteralPath $agy -PathType Leaf)) {
+        Write-Error "agy was not found on PATH or at $(Join-Path $HOME '.local/bin/agy')." -ErrorAction Continue
+        return
+    }
+    if (-not ((& $agy remote-control status 2>&1) -match 'Daemon state = running')) {
+        & $agy remote-control start
+    }
+    & $agy --remote-control @args
+}
+
 function Get-StockPrice {
     [CmdletBinding()]
     param (

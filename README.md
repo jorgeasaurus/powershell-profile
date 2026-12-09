@@ -88,6 +88,7 @@ Get-PubIP
 Test-PSGalleryReachable
 cpy "text"
 pst
+agyrc
 ```
 
 Stock lookup:
