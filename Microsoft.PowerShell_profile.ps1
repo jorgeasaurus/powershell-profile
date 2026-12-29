@@ -127,10 +127,9 @@ if ($script:IsWindowsPlatform) {
         }
 
         try {
-            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -Command "winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements; exit $LASTEXITCODE"' -Wait -NoNewWindow -PassThru
-            if ($null -eq $process -or $process.ExitCode -ne 0) {
-                $exitCode = if ($null -ne $process) { $process.ExitCode } else { 'unknown' }
-                throw "winget exited with code $exitCode."
+            & powershell.exe -NoProfile -Command 'winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 }' | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                throw "winget exited with code $LASTEXITCODE."
             }
             return $true
         } catch {
