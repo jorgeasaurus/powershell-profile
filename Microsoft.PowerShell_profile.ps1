@@ -121,20 +121,25 @@ if ($script:IsWindowsPlatform) {
         [OutputType([bool])]
         param()
 
-        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        if (-not (Get-Command -Name winget -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)) {
             Write-Warning "WinGet is not installed or not on PATH. Please upgrade PowerShell manually."
             return $false
         }
 
         try {
+            $powershellCommand = Get-Command -Name powershell.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $powershellCommand) {
+                throw "powershell.exe was not found on PATH."
+            }
+
             $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-            $startInfo.FileName = 'powershell.exe'
+            $startInfo.FileName = $powershellCommand.Source
             $startInfo.Arguments = '-NoProfile -Command "winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 }"'
             $startInfo.UseShellExecute = $false
 
             $process = [System.Diagnostics.Process]::Start($startInfo)
             if ($null -eq $process) {
-                throw "Failed to start powershell.exe."
+                throw "Failed to start $($powershellCommand.Source)."
             }
             try {
                 $process.WaitForExit()
@@ -240,7 +245,8 @@ if ($script:IsMacOSPlatform) {
         [OutputType([bool])]
         param()
 
-        if (-not (Get-Command brew -ErrorAction SilentlyContinue)) {
+        $brewCommand = Get-Command -Name brew -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $brewCommand) {
             Write-Warning 'Homebrew is not installed. Please install Homebrew first: /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
             return $false
         }
@@ -248,13 +254,13 @@ if ($script:IsMacOSPlatform) {
         try {
             foreach ($brewArgs in @('update', 'upgrade powershell --cask')) {
                 $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-                $startInfo.FileName = 'brew'
+                $startInfo.FileName = $brewCommand.Source
                 $startInfo.Arguments = $brewArgs
                 $startInfo.UseShellExecute = $false
 
                 $process = [System.Diagnostics.Process]::Start($startInfo)
                 if ($null -eq $process) {
-                    throw "Failed to start brew $brewArgs."
+                    throw "Failed to start $($brewCommand.Source) $brewArgs."
                 }
                 try {
                     $process.WaitForExit()
@@ -571,7 +577,7 @@ function Update-PowerShell {
             $updated = $false
             if ($PSCmdlet.ShouldProcess("PowerShell $currentVersion", "Update to $latestVersion")) {
                 if ($script:IsWindowsPlatform) {
-                    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+                    if (-not (Get-Command -Name winget -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)) {
                         Write-Warning "WinGet is not installed or not on PATH. Please upgrade PowerShell manually."
                         $succeeded = $true
                     } else {
@@ -580,7 +586,7 @@ function Update-PowerShell {
                         $succeeded = $updated
                     }
                 } elseif ($script:IsMacOSPlatform) {
-                    if (-not (Get-Command brew -ErrorAction SilentlyContinue)) {
+                    if (-not (Get-Command -Name brew -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)) {
                         Write-Warning 'Homebrew is not installed. Please install Homebrew first: /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
                         $succeeded = $true
                     } else {
