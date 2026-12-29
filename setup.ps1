@@ -7,8 +7,8 @@
 .DESCRIPTION
     Comprehensive setup script that:
     - Bootstraps to PowerShell 7 (Windows: auto-installs if needed)
-    - Installs PowerShell profile from GitHub
-    - Installs Oh My Posh prompt theme
+    - Installs PowerShell profile and local Oh My Posh theme (starbase.omp.json)
+    - Installs Oh My Posh prompt engine
     - Installs CaskaydiaCove Nerd Font
     - Installs Terminal-Icons
     - Windows only: Windows Terminal configuration
@@ -18,7 +18,9 @@
     Don't attempt to self-elevate on Windows (will fail if not admin).
 
 .EXAMPLE
-    irm https://github.com/jorgeasaurus/powershell-profile/raw/main/setup.ps1 | iex
+    git clone https://github.com/jorgeasaurus/powershell-profile.git
+    cd powershell-profile
+    .\setup.ps1
 
 .EXAMPLE
     .\setup.ps1 -Verbose
@@ -38,28 +40,167 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $reranInWindowsTerminal = $env:WINDOWSTERMINAL_RERAN -eq '1'
 
+$isWindowsPlatform = if ($null -ne (Get-Variable -Name IsWindows -ErrorAction SilentlyContinue)) {
+    [bool]$IsWindows
+} else {
+    $PSVersionTable.PSEdition -ne 'Core'
+}
+$isMacOSPlatform = if ($null -ne (Get-Variable -Name IsMacOS -ErrorAction SilentlyContinue)) {
+    [bool]$IsMacOS
+} else {
+    $false
+}
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
+
+function Format-ProcessArgument {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Argument
+    )
+
+    if ($Argument -eq '') {
+        return '""'
+    }
+
+    if ($Argument -notmatch '[\s"]') {
+        return $Argument
+    }
+
+    $escaped = $Argument -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Get-RelaunchArgumentList {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [Parameter(Mandatory)]
+        [string]$ScriptPath,
+
+        [object[]]$ExtraArguments
+    )
+
+    $argsList = [System.Collections.Generic.List[string]]::new()
+    $argsList.Add('-NoProfile')
+    $argsList.Add('-ExecutionPolicy')
+    $argsList.Add('Bypass')
+    $argsList.Add('-File')
+    $argsList.Add((Format-ProcessArgument -Argument $ScriptPath))
+
+    if ($VerbosePreference -eq 'Continue') {
+        $argsList.Add('-Verbose')
+    }
+
+    foreach ($arg in $ExtraArguments) {
+        if ($null -ne $arg) {
+            $argsList.Add((Format-ProcessArgument -Argument ([string]$arg)))
+        }
+    }
+
+    return $argsList.ToArray()
+}
+
+function Test-CaskaydiaCoveFontInstalled {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+
+    $fontNamePatterns = @(
+        '*CaskaydiaCove NF*',
+        '*CaskaydiaCove Nerd Font*',
+        '*Caskaydia Cove*Nerd*'
+    )
+
+    $registryPaths = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts',
+        'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
+    )
+
+    foreach ($regPath in $registryPaths) {
+        if (-not (Test-Path -LiteralPath $regPath)) {
+            continue
+        }
+
+        try {
+            $item = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+            foreach ($prop in $item.PSObject.Properties) {
+                if ($prop.Name -like 'PS*') {
+                    continue
+                }
+
+                $propName = [string]$prop.Name
+                $propValue = [string]$prop.Value
+                foreach ($pattern in $fontNamePatterns) {
+                    if ($propName -like $pattern -or $propValue -like '*CaskaydiaCove*') {
+                        return $true
+                    }
+                }
+            }
+        } catch {
+            Write-Verbose "Unable to query font registry key '$regPath': $($_.Exception.Message)"
+        }
+    }
+
+    $fontDirs = @()
+    if ($env:WINDIR) {
+        $fontDirs += (Join-Path -Path $env:WINDIR -ChildPath 'Fonts')
+    } else {
+        $fontDirs += 'C:\Windows\Fonts'
+    }
+    if ($env:LOCALAPPDATA) {
+        $fontDirs += (Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft\Windows\Fonts')
+    }
+
+    foreach ($dir in $fontDirs) {
+        if (-not (Test-Path -LiteralPath $dir)) {
+            continue
+        }
+
+        $match = Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Extension -in @('.ttf', '.otf') -and (
+                    $_.Name -like '*CaskaydiaCove*Nerd*' -or
+                    $_.Name -like '*CaskaydiaCove*NF*' -or
+                    $_.Name -like '*Caskaydia Cove*Nerd*'
+                )
+            } |
+            Select-Object -First 1
+
+        if ($match) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
 # ============================================================================
 # Self-Elevation (Windows Only)
 # ============================================================================
 
-if ($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') {
+if ($isWindowsPlatform) {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
     if (-not $isAdmin -and -not $NoElevate) {
+        $scriptPath = $MyInvocation.MyCommand.Path
+        if (-not $scriptPath -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+            Write-Error "Administrator privileges are required, and self-elevation requires running setup.ps1 from a local file. Download setup.ps1, inspect it, and run '.\setup.ps1' in an elevated PowerShell session."
+            exit 1
+        }
+
         Write-Host "Administrator privileges required. Relaunching as administrator..." -ForegroundColor Yellow
 
         try {
-            $scriptPath = $MyInvocation.MyCommand.Path
             $shell = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
-
-            if ($scriptPath) {
-                # Running from file
-                Start-Process $shell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`"" -Verb RunAs
-            } else {
-                # Running from remote (irm | iex)
-                $scriptUrl = 'https://github.com/jorgeasaurus/powershell-profile/raw/main/setup.ps1'
-                Start-Process $shell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm '$scriptUrl' | iex`"" -Verb RunAs
-            }
+            $relaunchArgs = Get-RelaunchArgumentList -ScriptPath $scriptPath -ExtraArguments $MyInvocation.UnboundArguments
+            Start-Process -FilePath $shell -ArgumentList ($relaunchArgs -join ' ') -Verb RunAs
             exit
         } catch {
             Write-Error "Failed to elevate privileges. Please run as administrator manually."
@@ -77,7 +218,7 @@ if ($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') {
 # Bootstrap to PowerShell 7 (Windows Only)
 # ============================================================================
 
-if (($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') -and $PSVersionTable.PSVersion.Major -lt 7) {
+if ($isWindowsPlatform -and $PSVersionTable.PSVersion.Major -lt 7) {
     Write-Host "PowerShell 7 required. Installing..." -ForegroundColor Cyan
 
     if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
@@ -97,33 +238,34 @@ if (($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') -and $PSVersionTable.P
             } catch {
                 Write-Verbose "App Installer registration failed, trying direct MSI installation for PowerShell 7..."
 
+                $tempDir = $null
                 try {
                     Write-Host "Downloading PowerShell 7 MSI..." -ForegroundColor Yellow
-                    $tempDir = "$env:TEMP\pwsh-install"
+                    $tempDir = Join-Path -Path $env:TEMP -ChildPath ("pwsh-install-{0}" -f [guid]::NewGuid().ToString('N'))
                     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
-                    $psRelease = Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -UseBasicParsing
+                    $psRelease = Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -TimeoutSec 30 -UseBasicParsing
                     $msiAsset = $psRelease.assets | Where-Object { $_.name -like '*win-x64.msi' } | Select-Object -First 1
 
                     if (-not $msiAsset) {
                         throw "Could not find PowerShell MSI in latest release"
                     }
 
-                    $msiPath = "$tempDir\PowerShell-7-win-x64.msi"
+                    $msiPath = Join-Path -Path $tempDir -ChildPath 'PowerShell-7-win-x64.msi'
                     Write-Verbose "Downloading from: $($msiAsset.browser_download_url)"
-                    Invoke-WebRequest -Uri $msiAsset.browser_download_url -OutFile $msiPath -UseBasicParsing
+                    Invoke-WebRequest -Uri $msiAsset.browser_download_url -OutFile $msiPath -TimeoutSec 120 -UseBasicParsing
 
                     Write-Host "Installing PowerShell 7..." -ForegroundColor Cyan
                     $msiArgs = @(
-                        "/i", "`"$msiPath`"",
-                        "/qn",
-                        "/norestart",
-                        "ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=1",
-                        "ADD_FILE_CONTEXT_MENU_RUNPOWERSHELL=1",
-                        "ENABLE_PSREMOTING=1",
-                        "REGISTER_MANIFEST=1",
-                        "USE_MU=1",
-                        "ENABLE_MU=1"
+                        '/i', (Format-ProcessArgument -Argument $msiPath),
+                        '/qn',
+                        '/norestart',
+                        'ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=1',
+                        'ADD_FILE_CONTEXT_MENU_RUNPOWERSHELL=1',
+                        'ENABLE_PSREMOTING=1',
+                        'REGISTER_MANIFEST=1',
+                        'USE_MU=1',
+                        'ENABLE_MU=1'
                     )
                     $msiProcess = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -NoNewWindow -PassThru
 
@@ -134,8 +276,6 @@ if (($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') -and $PSVersionTable.P
                     # Refresh PATH
                     $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User')
 
-                    Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-
                     if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
                         throw "PowerShell 7 installation succeeded but command not found. Reboot may be required."
                     }
@@ -145,11 +285,12 @@ if (($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') -and $PSVersionTable.P
                 } catch {
                     Write-Verbose "Direct MSI installation failed: $($_.Exception.Message)"
 
+                    $installScriptPath = $null
                     try {
                         Write-Host "Trying Microsoft's official PowerShell installer..." -ForegroundColor Yellow
-                        $installScriptPath = Join-Path $env:TEMP 'install-powershell.ps1'
-                        Invoke-WebRequest -Uri 'https://aka.ms/install-powershell.ps1' -OutFile $installScriptPath -UseBasicParsing
-                        powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScriptPath -UseMSI -Quiet
+                        $installScriptPath = Join-Path -Path $env:TEMP -ChildPath ("install-powershell-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
+                        Invoke-WebRequest -Uri 'https://aka.ms/install-powershell.ps1' -OutFile $installScriptPath -TimeoutSec 60 -UseBasicParsing
+                        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installScriptPath -UseMSI -Quiet
 
                         # Refresh PATH
                         $env:PATH = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User')
@@ -169,6 +310,14 @@ if (($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') -and $PSVersionTable.P
                         Write-Host ""
                         Write-Verbose "Error details: $($_.Exception.Message)"
                         exit 1
+                    } finally {
+                        if ($installScriptPath -and (Test-Path -LiteralPath $installScriptPath)) {
+                            Remove-Item -LiteralPath $installScriptPath -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                } finally {
+                    if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+                        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
                     }
                 }
             }
@@ -190,15 +339,23 @@ if (($IsWindows -or $PSVersionTable.PSEdition -ne 'Core') -and $PSVersionTable.P
     }
 
     # Relaunch in PowerShell 7
-    Write-Host "Relaunching in PowerShell 7..." -ForegroundColor Green
     $scriptPath = $MyInvocation.MyCommand.Path
 
-    if ($scriptPath) {
-        pwsh -NoProfile -ExecutionPolicy Bypass -File $scriptPath
+    if ($scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        Write-Host "Relaunching in PowerShell 7..." -ForegroundColor Green
+        $pwshArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath)
+        if ($VerbosePreference -eq 'Continue') {
+            $pwshArgs += '-Verbose'
+        }
+        if ($MyInvocation.UnboundArguments) {
+            $pwshArgs += $MyInvocation.UnboundArguments
+        }
+        & pwsh @pwshArgs
+        exit $LASTEXITCODE
     } else {
-        pwsh -NoProfile -ExecutionPolicy Bypass -Command "irm 'https://github.com/jorgeasaurus/powershell-profile/raw/main/setup.ps1' | iex"
+        Write-Host "[OK] PowerShell 7 is installed. Because setup was not run from a local script file, open PowerShell 7 (pwsh) and run setup.ps1 locally to finish setup." -ForegroundColor Yellow
+        exit 0
     }
-    exit
 }
 
 # ============================================================================
@@ -220,10 +377,10 @@ try {
 # Windows Prerequisites
 # ============================================================================
 
-if ($IsWindows) {
+if ($isWindowsPlatform) {
     Write-Verbose "Checking NuGet provider..."
     $nuget = Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue
-    if (-not $nuget -or $nuget.Version -lt '2.8.5.201') {
+    if (-not $nuget -or $nuget.Version -lt [version]'2.8.5.201') {
         Write-Verbose "Installing NuGet provider..."
         Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
         Write-Host "[OK] NuGet provider installed" -ForegroundColor Green
@@ -243,32 +400,100 @@ if ($IsWindows) {
 Write-Verbose "Installing PowerShell profile..."
 
 $profileDir = Split-Path -Parent $PROFILE
-if (-not (Test-Path $profileDir)) {
+if (-not (Test-Path -LiteralPath $profileDir)) {
     New-Item -Path $profileDir -ItemType Directory -Force | Out-Null
 }
 
-try {
-    Invoke-RestMethod -Uri 'https://github.com/jorgeasaurus/powershell-profile/raw/main/Microsoft.PowerShell_profile.ps1' -OutFile $PROFILE
-    Write-Host "[OK] Profile installed" -ForegroundColor Green
-} catch {
-    throw "Failed to download profile: $_"
+$localProfilePath = if ($PSScriptRoot) { Join-Path -Path $PSScriptRoot -ChildPath 'Microsoft.PowerShell_profile.ps1' } else { $null }
+if ($localProfilePath -and (Test-Path -LiteralPath $localProfilePath -PathType Leaf)) {
+    Copy-Item -LiteralPath $localProfilePath -Destination $PROFILE -Force
+    Write-Host "[OK] Profile installed from local checkout" -ForegroundColor Green
+} else {
+    $tempProfilePath = $null
+    try {
+        $tempProfilePath = [System.IO.Path]::GetTempFileName()
+        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jorgeasaurus/powershell-profile/main/Microsoft.PowerShell_profile.ps1' -OutFile $tempProfilePath -TimeoutSec 30
+        $profileContent = Get-Content -LiteralPath $tempProfilePath -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($profileContent)) {
+            throw "Downloaded profile is empty."
+        }
+        $parseTokens = $null
+        $parseErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($profileContent, [ref]$parseTokens, [ref]$parseErrors)
+        if ($parseErrors -and $parseErrors.Count -gt 0) {
+            throw "Downloaded profile has PowerShell syntax errors: $(($parseErrors | ForEach-Object { $_.Message }) -join '; ')"
+        }
+        Copy-Item -LiteralPath $tempProfilePath -Destination $PROFILE -Force
+        Write-Host "[OK] Profile installed" -ForegroundColor Green
+    } catch {
+        throw "Failed to install profile: $_"
+    } finally {
+        if ($tempProfilePath -and (Test-Path -LiteralPath $tempProfilePath)) {
+            Remove-Item -LiteralPath $tempProfilePath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# ============================================================================
+# Install Oh My Posh Theme (starbase.omp.json)
+# ============================================================================
+
+Write-Verbose "Installing Oh My Posh theme (starbase.omp.json)..."
+
+$themeDir = [IO.Path]::Combine($HOME, '.config', 'oh-my-posh')
+$themeDestPath = [IO.Path]::Combine($themeDir, 'starbase.omp.json')
+if (-not (Test-Path -LiteralPath $themeDir)) {
+    New-Item -Path $themeDir -ItemType Directory -Force | Out-Null
+}
+
+$localThemePath = if ($PSScriptRoot) { Join-Path -Path $PSScriptRoot -ChildPath 'starbase.omp.json' } else { $null }
+if ($localThemePath -and (Test-Path -LiteralPath $localThemePath -PathType Leaf)) {
+    Copy-Item -LiteralPath $localThemePath -Destination $themeDestPath -Force
+    Write-Host "[OK] Oh My Posh theme installed locally ($themeDestPath)" -ForegroundColor Green
+} else {
+    $tempThemePath = $null
+    try {
+        $tempThemePath = [System.IO.Path]::GetTempFileName()
+        Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/jorgeasaurus/powershell-profile/main/starbase.omp.json' -OutFile $tempThemePath -TimeoutSec 30
+        $null = Get-Content -LiteralPath $tempThemePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        Copy-Item -LiteralPath $tempThemePath -Destination $themeDestPath -Force
+        Write-Host "[OK] Oh My Posh theme installed ($themeDestPath)" -ForegroundColor Green
+    } catch {
+        Write-Warning "Failed to install local Oh My Posh theme (starbase.omp.json): $_"
+    } finally {
+        if ($tempThemePath -and (Test-Path -LiteralPath $tempThemePath)) {
+            Remove-Item -LiteralPath $tempThemePath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # ============================================================================
 # Install Oh My Posh
 # ============================================================================
 
-if ($IsWindows) {
+if ($isWindowsPlatform) {
     if (-not (Get-Command oh-my-posh -ErrorAction SilentlyContinue)) {
-        Write-Verbose "Installing Oh My Posh..."
-        winget install -e --id JanDeDobbeleer.OhMyPosh --accept-package-agreements --accept-source-agreements --silent | Out-Null
-        Write-Host "[OK] Oh My Posh installed" -ForegroundColor Green
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Verbose "Installing Oh My Posh..."
+            winget install -e --id JanDeDobbeleer.OhMyPosh --accept-package-agreements --accept-source-agreements --silent | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "[OK] Oh My Posh installed" -ForegroundColor Green
+            } else {
+                Write-Warning "Oh My Posh installation via WinGet exited with code $LASTEXITCODE. Install manually: https://ohmyposh.dev/docs/installation/windows"
+            }
+        } else {
+            Write-Warning "WinGet is not available; skipping Oh My Posh installation. Install manually: https://ohmyposh.dev/docs/installation/windows"
+        }
     }
-} elseif ($IsMacOS) {
+} elseif ($isMacOSPlatform) {
     if (-not (Get-Command oh-my-posh -ErrorAction SilentlyContinue)) {
-        Write-Verbose "Installing Oh My Posh..."
-        brew install oh-my-posh 2>&1 | Out-Null
-        Write-Host "[OK] Oh My Posh installed" -ForegroundColor Green
+        if (Get-Command brew -ErrorAction SilentlyContinue) {
+            Write-Verbose "Installing Oh My Posh..."
+            brew install oh-my-posh 2>&1 | Out-Null
+            Write-Host "[OK] Oh My Posh installed" -ForegroundColor Green
+        } else {
+            Write-Warning "Homebrew is not available; skipping Oh My Posh installation."
+        }
     }
 }
 
@@ -276,36 +501,55 @@ if ($IsWindows) {
 # Install Nerd Font
 # ============================================================================
 
-if ($IsWindows) {
-    [void][System.Reflection.Assembly]::LoadWithPartialName('System.Drawing')
-    $fontInstalled = (New-Object System.Drawing.Text.InstalledFontCollection).Families.Name -contains 'CaskaydiaCove NF'
+if ($isWindowsPlatform) {
+    $fontInstalled = Test-CaskaydiaCoveFontInstalled
 
     if (-not $fontInstalled) {
         Write-Verbose "Installing CaskaydiaCove Nerd Font..."
 
-        $zipPath = "$env:TEMP\CascadiaCode.zip"
-        $extractPath = "$env:TEMP\CascadiaCode"
+        $fontTempId = [guid]::NewGuid().ToString('N')
+        $zipPath = Join-Path -Path $env:TEMP -ChildPath "CascadiaCode-$fontTempId.zip"
+        $extractPath = Join-Path -Path $env:TEMP -ChildPath "CascadiaCode-$fontTempId"
 
-        Invoke-RestMethod -Uri 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.2.1/CascadiaCode.zip' -OutFile $zipPath
-        Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+        try {
+            Invoke-WebRequest -Uri 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.2.1/CascadiaCode.zip' -OutFile $zipPath -TimeoutSec 120
+            Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
 
-        $shellFonts = (New-Object -ComObject Shell.Application).Namespace(0x14)
-        Get-ChildItem -Path $extractPath -Filter "*.ttf" -Recurse | ForEach-Object {
-            if (-not (Test-Path "C:\Windows\Fonts\$($_.Name)")) {
-                $shellFonts.CopyHere($_.FullName, 0x10)
+            $shellFonts = (New-Object -ComObject Shell.Application).Namespace(0x14)
+            $systemFontsDir = if ($env:WINDIR) { Join-Path -Path $env:WINDIR -ChildPath 'Fonts' } else { 'C:\Windows\Fonts' }
+            $userFontsDir = if ($env:LOCALAPPDATA) { Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft\Windows\Fonts' } else { $null }
+
+            Get-ChildItem -Path $extractPath -Filter '*.ttf' -Recurse | ForEach-Object {
+                $inSystemFonts = Test-Path -LiteralPath (Join-Path -Path $systemFontsDir -ChildPath $_.Name)
+                $inUserFonts = $userFontsDir -and (Test-Path -LiteralPath (Join-Path -Path $userFontsDir -ChildPath $_.Name))
+                if (-not $inSystemFonts -and -not $inUserFonts) {
+                    $shellFonts.CopyHere($_.FullName, 0x10)
+                }
+            }
+
+            Write-Host "[OK] CaskaydiaCove Nerd Font installed" -ForegroundColor Green
+        } finally {
+            if (Test-Path -LiteralPath $extractPath) {
+                Remove-Item -LiteralPath $extractPath -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $zipPath) {
+                Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
             }
         }
-
-        Remove-Item $extractPath -Recurse -Force
-        Remove-Item $zipPath -Force
-
-        Write-Host "[OK] CaskaydiaCove Nerd Font installed" -ForegroundColor Green
     }
-} elseif ($IsMacOS) {
-    if (-not (Test-Path "$HOME/Library/Fonts/CaskaydiaCoveNerdFont-Regular.ttf")) {
-        Write-Verbose "Installing CaskaydiaCove Nerd Font..."
-        brew install --cask font-cascadia-code-nf 2>&1 | Out-Null
-        Write-Host "[OK] CaskaydiaCove Nerd Font installed" -ForegroundColor Green
+} elseif ($isMacOSPlatform) {
+    $macFontDir = Join-Path -Path $HOME -ChildPath 'Library/Fonts'
+    $macFontInstalled = (Test-Path -LiteralPath $macFontDir) -and [bool](
+        Get-ChildItem -LiteralPath $macFontDir -Filter 'CaskaydiaCove*' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    )
+    if (-not $macFontInstalled) {
+        if (Get-Command brew -ErrorAction SilentlyContinue) {
+            Write-Verbose "Installing CaskaydiaCove Nerd Font..."
+            brew install --cask font-cascadia-code-nf 2>&1 | Out-Null
+            Write-Host "[OK] CaskaydiaCove Nerd Font installed" -ForegroundColor Green
+        } else {
+            Write-Warning "Homebrew is not available; skipping CaskaydiaCove Nerd Font installation."
+        }
     }
 }
 
@@ -323,26 +567,30 @@ if (-not (Get-Module -ListAvailable -Name Terminal-Icons)) {
 # Windows Terminal Install/Configure/Relaunch (Windows Only)
 # ============================================================================
 
-if ($IsWindows) {
+if ($isWindowsPlatform) {
     Write-Verbose "Ensuring Windows Terminal is installed..."
 
     $wtExecutable = (Get-Command wt -ErrorAction SilentlyContinue).Source
 
     if (-not $wtExecutable) {
-        try {
-            winget install -e --id Microsoft.WindowsTerminal --accept-package-agreements --accept-source-agreements --silent --disable-interactivity --source winget 2>&1 | Out-Null
-            $wtExecutable = (Get-Command wt -ErrorAction SilentlyContinue).Source
-            if ($wtExecutable) {
-                Write-Host "[OK] Windows Terminal installed" -ForegroundColor Green
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            try {
+                winget install -e --id Microsoft.WindowsTerminal --accept-package-agreements --accept-source-agreements --silent --disable-interactivity --source winget 2>&1 | Out-Null
+                $wtExecutable = (Get-Command wt -ErrorAction SilentlyContinue).Source
+                if ($wtExecutable) {
+                    Write-Host "[OK] Windows Terminal installed" -ForegroundColor Green
+                }
+            } catch {
+                Write-Verbose "Windows Terminal installation skipped: $_"
             }
-        } catch {
-            Write-Verbose "Windows Terminal installation skipped: $_"
+        } else {
+            Write-Verbose "WinGet is not available; skipping Windows Terminal installation"
         }
     }
 
-    if (-not $wtExecutable) {
-        $fallbackWt = "$env:LOCALAPPDATA\Microsoft\WindowsApps\wt.exe"
-        if (Test-Path $fallbackWt) {
+    if (-not $wtExecutable -and $env:LOCALAPPDATA) {
+        $fallbackWt = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft\WindowsApps\wt.exe'
+        if (Test-Path -LiteralPath $fallbackWt) {
             $wtExecutable = $fallbackWt
         }
     }
@@ -350,15 +598,15 @@ if ($IsWindows) {
     if ($wtExecutable) {
         Write-Verbose "Configuring Windows Terminal..."
 
-        $wtSettingsPath = "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"
+        $wtSettingsPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
 
-        if (Test-Path $wtSettingsPath) {
+        if (Test-Path -LiteralPath $wtSettingsPath) {
             try {
                 $backupPath = "$wtSettingsPath.backup_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-                Copy-Item $wtSettingsPath $backupPath -Force
+                Copy-Item -LiteralPath $wtSettingsPath -Destination $backupPath -Force
                 Write-Verbose "Settings backed up to: $backupPath"
 
-                $settings = Get-Content $wtSettingsPath -Raw | ConvertFrom-Json
+                $settings = Get-Content -LiteralPath $wtSettingsPath -Raw | ConvertFrom-Json
 
                 $pwshProfile = $settings.profiles.list | Where-Object {
                     $_.name -eq 'PowerShell' -and $_.source -eq 'Windows.Terminal.PowershellCore'
@@ -379,7 +627,7 @@ if ($IsWindows) {
                     $settings.profiles.defaults | Add-Member -NotePropertyName 'useAcrylic' -NotePropertyValue $true -Force
                     $settings | Add-Member -NotePropertyName 'initialCols' -NotePropertyValue 150 -Force
 
-                    $settings | ConvertTo-Json -Depth 100 | Set-Content $wtSettingsPath -Encoding UTF8
+                    $settings | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $wtSettingsPath -Encoding UTF8
 
                     Write-Host "[OK] Windows Terminal configured (PowerShell 7 default)" -ForegroundColor Green
                 } else {
@@ -393,25 +641,19 @@ if ($IsWindows) {
         }
 
         if (-not $reranInWindowsTerminal -and -not $env:WT_SESSION) {
-            try {
-                $scriptPath = $MyInvocation.MyCommand.Path
-                $wtArgs = @('pwsh', '-NoProfile', '-ExecutionPolicy', 'Bypass')
-
-                if ($scriptPath) {
-                    $wtArgs += @('-File', "`"$scriptPath`"")
-                    if ($MyInvocation.UnboundArguments) {
-                        $wtArgs += $MyInvocation.UnboundArguments
-                    }
-                } else {
-                    $wtArgs += @('-Command', "`"irm 'https://github.com/jorgeasaurus/powershell-profile/raw/main/setup.ps1' | iex`"")
+            $scriptPath = $MyInvocation.MyCommand.Path
+            if ($scriptPath -and (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+                try {
+                    $wtArgs = @('pwsh') + (Get-RelaunchArgumentList -ScriptPath $scriptPath -ExtraArguments $MyInvocation.UnboundArguments)
+                    $wtArgumentList = $wtArgs -join ' '
+                    Write-Host "Relaunching this script inside Windows Terminal..." -ForegroundColor Yellow
+                    Start-Process -FilePath $wtExecutable -ArgumentList $wtArgumentList -Environment @{ 'WINDOWSTERMINAL_RERAN' = '1' }
+                    exit
+                } catch {
+                    Write-Verbose "Windows Terminal relaunch skipped: $_"
                 }
-
-                $wtArgumentList = $wtArgs -join ' '
-                Write-Host "Relaunching this script inside Windows Terminal..." -ForegroundColor Yellow
-                Start-Process -FilePath $wtExecutable -ArgumentList $wtArgumentList -Environment @{ 'WINDOWSTERMINAL_RERAN' = '1' }
-                exit
-            } catch {
-                Write-Verbose "Windows Terminal relaunch skipped: $_"
+            } else {
+                Write-Verbose "Windows Terminal relaunch skipped (not running from a local script file)"
             }
         }
     } else {
@@ -427,7 +669,7 @@ Write-Host "`n========================================" -ForegroundColor Cyan
 Write-Host "  Setup Complete!" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Cyan
 
-if ($IsWindows) {
+if ($isWindowsPlatform) {
     Write-Host "`n  -> Close and reopen Windows Terminal" -ForegroundColor Yellow
     Write-Host "  -> PowerShell 7 is now your default shell`n" -ForegroundColor Yellow
 } else {

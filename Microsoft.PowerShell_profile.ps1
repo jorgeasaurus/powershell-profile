@@ -1,11 +1,37 @@
-﻿### PowerShell Profile Refactor
-### Version 1.04 - Simplified
-$OutputEncoding = [console]::InputEncoding = [console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+### PowerShell Profile Refactor
+### Version 1.05 - Hardened
+$OutputEncoding = [System.Text.UTF8Encoding]::new()
+try {
+    if (-not [Console]::IsInputRedirected) {
+        [Console]::InputEncoding = $OutputEncoding
+    }
+    if (-not [Console]::IsOutputRedirected) {
+        [Console]::OutputEncoding = $OutputEncoding
+    }
+} catch {
+    Write-Verbose "Skipping console encoding update in non-interactive host: $($_.Exception.Message)"
+}
 $debug = $false
 
-# Light mode: Set $env:PROFILE_LIGHT=1 to skip network calls and module imports
+# Light mode: Set $env:PROFILE_LIGHT=1 to skip network calls, theme init, and module imports
 # Useful for non-interactive shells, scripts, or constrained environments
 $script:LightMode = $env:PROFILE_LIGHT -eq '1'
+
+# Auto-update on startup is opt-in to avoid silently overwriting $PROFILE from remote main.
+# Set $env:PROFILE_AUTO_UPDATE=1 to enable periodic startup checks, or run Update-Profile / Update-PowerShell manually.
+$script:AutoUpdate = $env:PROFILE_AUTO_UPDATE -eq '1'
+
+# Platform flags with Windows PowerShell 5.1 fallback ($IsWindows/$IsMacOS are PS 6+ only)
+$script:IsWindowsPlatform = if ($null -ne (Get-Variable -Name IsWindows -ErrorAction SilentlyContinue)) {
+    [bool]$IsWindows
+} else {
+    $PSVersionTable.PSEdition -ne 'Core'
+}
+$script:IsMacOSPlatform = if ($null -ne (Get-Variable -Name IsMacOS -ErrorAction SilentlyContinue)) {
+    [bool]$IsMacOS
+} else {
+    $false
+}
 
 # Define the update interval in days, set to -1 to always check
 $updateInterval = 7
@@ -40,17 +66,17 @@ if ($debug) {
 
 $UserProfile = $HOME
 # Ensure $Onedrive variable is defined (if not, set it)
-
-if (Test-Path ~/Library/CloudStorage/OneDrive-Personal) {
-    Set-Variable -Name Onedrive -Value "~/Library/CloudStorage/OneDrive-Personal" -Scope Global
+$macOneDrivePath = [IO.Path]::Combine($HOME, 'Library', 'CloudStorage', 'OneDrive-Personal')
+if (Test-Path -LiteralPath $macOneDrivePath) {
+    Set-Variable -Name Onedrive -Value $macOneDrivePath -Scope Global
 } else {
-    Set-Variable -Name Onedrive -Value "$UserProfile/OneDrive" -Scope Global
+    Set-Variable -Name Onedrive -Value ([IO.Path]::Combine($UserProfile, 'OneDrive')) -Scope Global
 }
 
 # Oh My Posh theme configuration
 # Prefer a local copy of the theme; fall back to the copy in this repo.
 $OhMyPoshTheme = [IO.Path]::Combine($HOME, '.config', 'oh-my-posh', 'starbase.omp.json')
-if (-not (Test-Path $OhMyPoshTheme)) {
+if (-not (Test-Path -LiteralPath $OhMyPoshTheme)) {
     $OhMyPoshTheme = "https://raw.githubusercontent.com/jorgeasaurus/powershell-profile/main/starbase.omp.json"
 }
 
@@ -58,7 +84,7 @@ if (-not (Test-Path $OhMyPoshTheme)) {
 $UserStockSymbol = "SPCX"
 
 # Platform-specific initialization
-if ($IsWindows) {
+if ($script:IsWindowsPlatform) {
     # Admin Check
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
@@ -76,17 +102,12 @@ if ($IsWindows) {
 
 # macOS blocks terminals from ~/Documents until the user grants access, which made the
 # update check run on every start. Keep the timestamp beside the profile off Windows.
-$profileStatePath = if ($IsWindows) {
+$profileStatePath = if ($script:IsWindowsPlatform) {
     [IO.Path]::Combine($env:USERPROFILE, 'Documents', 'PowerShell')
 } else {
     [IO.Path]::Combine($HOME, '.config', 'powershell')
 }
 $timeFilePath = [IO.Path]::Combine($profileStatePath, 'LastExecutionTime.txt')
-if (-not (Test-Path $timeFilePath)) {
-    New-Item -Path $profileStatePath -ItemType Directory -Force | Out-Null
-    (Get-Date -Format 'yyyy-MM-dd') | Out-File -FilePath $timeFilePath -Force
-}
-
 
 # Import optional profile modules without installing packages during startup.
 if (-not $script:LightMode) {
@@ -94,8 +115,13 @@ if (-not $script:LightMode) {
 }
 
 # Windows-specific functions
-if ($IsWindows) {
+if ($script:IsWindowsPlatform) {
     function Invoke-WindowsPowerShellUpgrade {
+        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Warning "WinGet is not installed or not on PATH. Please upgrade PowerShell manually."
+            return $false
+        }
+
         try {
             Start-Process powershell.exe -ArgumentList "-NoProfile -Command winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements" -Wait -NoNewWindow
             return $true
@@ -188,7 +214,7 @@ if ($IsWindows) {
 }
 
 # macOS-specific functions
-if ($IsMacOS) {
+if ($script:IsMacOSPlatform) {
     function Invoke-MacPowerShellUpgrade {
         if (-not (Get-Command brew -ErrorAction SilentlyContinue)) {
             Write-Warning "Homebrew is not installed. Please install Homebrew first: /bin/bash -c '$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)'"
@@ -208,42 +234,211 @@ if ($IsMacOS) {
 
 # OS-agnostic functions
 
+function ConvertTo-VersionInfo {
+    <#
+    .SYNOPSIS
+        Parses Version, SemanticVersion, or version strings (including prereleases and 4-part versions) into a normalized comparable structure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowNull()]
+        [object]$Version
+    )
+
+    if ($null -eq $Version) {
+        return $null
+    }
+
+    $raw = $Version.ToString().Trim()
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return $null
+    }
+
+    $raw = $raw -replace '^[vV]', ''
+    $withoutMeta = ($raw -split '\+', 2)[0]
+    $parts = $withoutMeta -split '-', 2
+    $corePart = $parts[0]
+    $prerelease = if ($parts.Count -gt 1) { $parts[1] } else { '' }
+
+    $numericTokens = $corePart -split '\.'
+    if ($numericTokens.Count -lt 1 -or $numericTokens.Count -gt 4) {
+        return $null
+    }
+
+    $nums = @(0, 0, 0, 0)
+    for ($i = 0; $i -lt $numericTokens.Count; $i++) {
+        $parsedInt = 0
+        if (-not [int]::TryParse($numericTokens[$i], [ref]$parsedInt) -or $parsedInt -lt 0) {
+            return $null
+        }
+        $nums[$i] = $parsedInt
+    }
+
+    $prereleaseParts = if ([string]::IsNullOrEmpty($prerelease)) {
+        @()
+    } else {
+        @($prerelease -split '\.')
+    }
+
+    $prereleaseSortTokens = foreach ($token in $prereleaseParts) {
+        if ($token -match '^\d+$') {
+            '0:' + $token.PadLeft(18, '0')
+        } else {
+            '1:' + $token.ToLowerInvariant()
+        }
+    }
+
+    [PSCustomObject]@{
+        Raw               = $raw
+        Major             = $nums[0]
+        Minor             = $nums[1]
+        Patch             = $nums[2]
+        Revision          = $nums[3]
+        IsStable          = if ([string]::IsNullOrEmpty($prerelease)) { 1 } else { 0 }
+        Prerelease        = $prerelease
+        PrereleaseParts   = $prereleaseParts
+        PrereleaseSortKey = ($prereleaseSortTokens -join ([char]1))
+    }
+}
+
+function Compare-VersionSafe {
+    <#
+    .SYNOPSIS
+        Safely compares two versions across [Version], [SemanticVersion], and version strings without throwing on prereleases or 4-part versions.
+        Returns -1 if Left < Right, 0 if equal, 1 if Left > Right.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory)]
+        [object]$Left,
+
+        [Parameter(Mandatory)]
+        [object]$Right
+    )
+
+    $leftInfo = ConvertTo-VersionInfo -Version $Left
+    $rightInfo = ConvertTo-VersionInfo -Version $Right
+
+    if (-not $leftInfo -or -not $rightInfo) {
+        return [string]::Compare($Left.ToString(), $Right.ToString(), [System.StringComparison]::OrdinalIgnoreCase)
+    }
+
+    foreach ($field in @('Major', 'Minor', 'Patch', 'Revision')) {
+        if ($leftInfo.$field -ne $rightInfo.$field) {
+            return $(if ($leftInfo.$field -lt $rightInfo.$field) { -1 } else { 1 })
+        }
+    }
+
+    if ($leftInfo.IsStable -ne $rightInfo.IsStable) {
+        return $(if ($leftInfo.IsStable -lt $rightInfo.IsStable) { -1 } else { 1 })
+    }
+
+    if ($leftInfo.IsStable -eq 1) {
+        return 0
+    }
+
+    $maxLen = [Math]::Max($leftInfo.PrereleaseParts.Count, $rightInfo.PrereleaseParts.Count)
+    for ($i = 0; $i -lt $maxLen; $i++) {
+        if ($i -ge $leftInfo.PrereleaseParts.Count) { return -1 }
+        if ($i -ge $rightInfo.PrereleaseParts.Count) { return 1 }
+
+        $lPart = $leftInfo.PrereleaseParts[$i]
+        $rPart = $rightInfo.PrereleaseParts[$i]
+        $lNum = [long]0
+        $rNum = [long]0
+        $lIsNum = [long]::TryParse($lPart, [ref]$lNum)
+        $rIsNum = [long]::TryParse($rPart, [ref]$rNum)
+
+        if ($lIsNum -and $rIsNum) {
+            if ($lNum -ne $rNum) {
+                return $(if ($lNum -lt $rNum) { -1 } else { 1 })
+            }
+        } elseif ($lIsNum -ne $rIsNum) {
+            # Per SemVer 2.0.0, numeric identifiers have lower precedence than non-numeric identifiers
+            return $(if ($lIsNum) { -1 } else { 1 })
+        } else {
+            $cmp = [string]::Compare($lPart, $rPart, [System.StringComparison]::OrdinalIgnoreCase)
+            if ($cmp -ne 0) {
+                return $(if ($cmp -lt 0) { -1 } else { 1 })
+            }
+        }
+    }
+
+    return 0
+}
+
 # Check for Profile Updates
 function Update-Profile {
     [CmdletBinding(SupportsShouldProcess)]
-    param()
+    param(
+        [int]$TimeoutSec = 15,
+        [switch]$PassThru
+    )
+
+    $tempProfilePath = $null
+    $succeeded = $false
 
     try {
-        # Use platform-appropriate temp directory without modifying $env:temp
-        $tempDir = if ($IsWindows) {
-            $env:TEMP
-        } else {
-            "$HOME/.cache"
-        }
-
-        # Ensure temp directory exists
-        if (-not (Test-Path $tempDir)) {
-            New-Item -Path $tempDir -ItemType Directory -Force | Out-Null
-        }
-
         $url = "https://raw.githubusercontent.com/jorgeasaurus/powershell-profile/main/Microsoft.PowerShell_profile.ps1"
-        $tempProfilePath = Join-Path $tempDir "Microsoft.PowerShell_profile.ps1"
+        $tempProfilePath = [System.IO.Path]::GetTempFileName()
 
-        $oldhash = Get-FileHash $PROFILE
-        Invoke-RestMethod $url -OutFile $tempProfilePath
-        $newhash = Get-FileHash $tempProfilePath
-        if ($newhash.Hash -ne $oldhash.Hash) {
+        $webParams = @{
+            Uri         = $url
+            OutFile     = $tempProfilePath
+            TimeoutSec  = $TimeoutSec
+            ErrorAction = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $webParams.UseBasicParsing = $true
+        }
+        Invoke-WebRequest @webParams
+
+        $downloadedContent = Get-Content -LiteralPath $tempProfilePath -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($downloadedContent)) {
+            throw "Downloaded profile is empty."
+        }
+
+        $parseTokens = $null
+        $parseErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseInput($downloadedContent, [ref]$parseTokens, [ref]$parseErrors)
+        if ($parseErrors -and $parseErrors.Count -gt 0) {
+            $errorSummary = ($parseErrors | ForEach-Object { $_.Message }) -join '; '
+            throw "Downloaded profile failed PowerShell syntax validation: $errorSummary"
+        }
+
+        $oldHash = if (Test-Path -LiteralPath $PROFILE -PathType Leaf) {
+            (Get-FileHash -LiteralPath $PROFILE -Algorithm SHA256).Hash
+        } else {
+            $null
+        }
+        $newHash = (Get-FileHash -LiteralPath $tempProfilePath -Algorithm SHA256).Hash
+
+        if ($newHash -ne $oldHash) {
             if ($PSCmdlet.ShouldProcess($PROFILE, "Replace profile with latest version")) {
-                Copy-Item -Path $tempProfilePath -Destination $PROFILE -Force
+                $profileParent = Split-Path -Parent $PROFILE
+                if ($profileParent -and -not (Test-Path -LiteralPath $profileParent)) {
+                    New-Item -Path $profileParent -ItemType Directory -Force | Out-Null
+                }
+                Copy-Item -LiteralPath $tempProfilePath -Destination $PROFILE -Force
                 Write-Host "Profile has been updated. Please restart your shell to reflect changes" -ForegroundColor Magenta
             }
         } else {
             Write-Host "Profile is up to date." -ForegroundColor Green
         }
+
+        $succeeded = $true
     } catch {
         Write-Error "Unable to check for `$profile updates: $_"
     } finally {
-        Remove-Item $tempProfilePath -ErrorAction SilentlyContinue
+        if ($tempProfilePath -and (Test-Path -LiteralPath $tempProfilePath)) {
+            Remove-Item -LiteralPath $tempProfilePath -Force -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($PassThru) {
+        return $succeeded
     }
 }
 
@@ -257,6 +452,7 @@ function Test-UpdateDue {
         Number of days between updates. Use -1 to always return true.
     #>
     [CmdletBinding()]
+    [OutputType([bool])]
     param(
         [Parameter(Mandatory)]
         [string]$TimeFilePath,
@@ -266,11 +462,12 @@ function Test-UpdateDue {
     )
 
     if ($IntervalDays -eq -1) { return $true }
-    if (-not (Test-Path $TimeFilePath)) { return $true }
+    if (-not (Test-Path -LiteralPath $TimeFilePath)) { return $true }
 
     try {
-        $lastCheck = [datetime]::ParseExact((Get-Content -Path $TimeFilePath), 'yyyy-MM-dd', $null)
-        return ((Get-Date).Date - $lastCheck.Date).TotalDays -gt $IntervalDays
+        $rawDate = (Get-Content -LiteralPath $TimeFilePath -Raw -ErrorAction Stop).Trim()
+        $lastCheck = [datetime]::ParseExact($rawDate, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+        return ((Get-Date).Date - $lastCheck.Date).TotalDays -ge $IntervalDays
     } catch {
         return $true
     }
@@ -289,21 +486,42 @@ function Save-UpdateTimestamp {
         [string]$TimeFilePath
     )
 
+    $parentDir = Split-Path -Parent $TimeFilePath
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
+    }
     (Get-Date -Format 'yyyy-MM-dd') | Out-File -FilePath $TimeFilePath -Force
 }
 
 function Update-PowerShell {
     [CmdletBinding(SupportsShouldProcess)]
-    param()
+    param(
+        [int]$TimeoutSec = 15,
+        [switch]$PassThru
+    )
+
+    $succeeded = $false
 
     try {
         Write-Host "Checking for PowerShell updates..." -ForegroundColor Cyan
         $updateNeeded = $false
         $currentVersion = $PSVersionTable.PSVersion.ToString()
         $gitHubApiUrl = "https://api.github.com/repos/PowerShell/PowerShell/releases/latest"
-        $latestReleaseInfo = Invoke-RestMethod -Uri $gitHubApiUrl
-        $latestVersion = $latestReleaseInfo.tag_name.Trim('v')
-        if ([Version]$currentVersion -lt [Version]$latestVersion) {
+        $restParams = @{
+            Uri         = $gitHubApiUrl
+            TimeoutSec  = $TimeoutSec
+            ErrorAction = 'Stop'
+        }
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $restParams.UseBasicParsing = $true
+        }
+        $latestReleaseInfo = Invoke-RestMethod @restParams
+        if (-not $latestReleaseInfo -or [string]::IsNullOrWhiteSpace($latestReleaseInfo.tag_name)) {
+            throw "GitHub release response did not include a tag_name."
+        }
+
+        $latestVersion = $latestReleaseInfo.tag_name.TrimStart('v', 'V')
+        if ((Compare-VersionSafe -Left $currentVersion -Right $latestVersion) -lt 0) {
             $updateNeeded = $true
         }
 
@@ -311,9 +529,9 @@ function Update-PowerShell {
             Write-Host "Updating PowerShell..." -ForegroundColor Yellow
             $updated = $false
             if ($PSCmdlet.ShouldProcess("PowerShell $currentVersion", "Update to $latestVersion")) {
-                if ($IsWindows) {
+                if ($script:IsWindowsPlatform) {
                     $updated = Invoke-WindowsPowerShellUpgrade
-                } elseif ($IsMacOS) {
+                } elseif ($script:IsMacOSPlatform) {
                     $updated = Invoke-MacPowerShellUpgrade
                 } else {
                     Write-Warning "Automatic PowerShell updates are not supported on this operating system."
@@ -323,21 +541,29 @@ function Update-PowerShell {
             if ($updated) {
                 Write-Host "PowerShell has been updated. Please restart your shell to reflect changes" -ForegroundColor Magenta
             }
+            $succeeded = $updated
         } else {
             Write-Host "Your PowerShell is up to date." -ForegroundColor Green
+            $succeeded = $true
         }
     } catch {
         Write-Error "Failed to update PowerShell. Error: $_"
     }
+
+    if ($PassThru) {
+        return $succeeded
+    }
 }
 
-# Check for profile and PowerShell updates (single interval gate) - skip in light mode
-if (-not $script:LightMode -and -not $debug -and (Test-UpdateDue -TimeFilePath $timeFilePath -IntervalDays $updateInterval)) {
-    Update-Profile
-    Update-PowerShell
-    Save-UpdateTimestamp -TimeFilePath $timeFilePath
-} elseif ($script:LightMode) {
-    # Silent in light mode
+# Check for profile and PowerShell updates (opt-in via $env:PROFILE_AUTO_UPDATE='1') - skip in light/debug mode
+if (-not $script:LightMode -and -not $debug -and $script:AutoUpdate -and (Test-UpdateDue -TimeFilePath $timeFilePath -IntervalDays $updateInterval)) {
+    $profileCheckOk = Update-Profile -PassThru
+    $pwshCheckOk = Update-PowerShell -PassThru
+    if ($profileCheckOk -and $pwshCheckOk) {
+        Save-UpdateTimestamp -TimeFilePath $timeFilePath
+    }
+} elseif ($script:LightMode -or -not $script:AutoUpdate) {
+    # Silent in light mode or when automatic startup updates are not opted in
 } elseif (-not $debug) {
     Write-Warning "Profile/PowerShell update skipped. Last update check was within the last $updateInterval day(s)."
 } else {
@@ -500,7 +726,7 @@ function gc { param($m) git commit -m "$m" }
 
 function gp { git push }
 
-function gcl { git clone "$args" }
+function gcl { git clone @args }
 
 function gcom {
     git add .
@@ -546,17 +772,26 @@ function Get-StockPrice {
 
     process {
         foreach ($stock in $Symbol) {
+            if ([string]::IsNullOrWhiteSpace($stock)) {
+                continue
+            }
+
             try {
-                $ticker = $stock.ToUpperInvariant()
-                $url = "https://query1.finance.yahoo.com/v8/finance/chart/$ticker`?interval=1d&range=1d"
+                $ticker = $stock.Trim().ToUpperInvariant()
+                $encodedTicker = [Uri]::EscapeDataString($ticker)
+                $url = "https://query1.finance.yahoo.com/v8/finance/chart/$encodedTicker`?interval=1d&range=1d"
                 $response = Invoke-RestMethod -Uri $url -Method Get -TimeoutSec 5 -ErrorAction Stop
 
                 if ($response.chart.result) {
                     $quote = $response.chart.result[0].meta
                     $currentPrice = $quote.regularMarketPrice
-                    $previousClose = $quote.previousClose
-                    $change = if ($previousClose) { $currentPrice - $previousClose } else { $null }
-                    $changePercent = if ($previousClose) { ($change / $previousClose) * 100 } else { $null }
+                    $previousClose = if ($null -ne $quote.previousClose) {
+                        $quote.previousClose
+                    } else {
+                        $quote.chartPreviousClose
+                    }
+                    $change = if ($null -ne $currentPrice -and $null -ne $previousClose) { $currentPrice - $previousClose } else { $null }
+                    $changePercent = if ($null -ne $change -and $previousClose) { ($change / $previousClose) * 100 } else { $null }
 
                     $results += [PSCustomObject]@{
                         Symbol        = $ticker
@@ -632,7 +867,12 @@ function Get-InstalledModuleFast {
             }
 
             if ($fullInfo.PrivateData.PSData.Prerelease) {
-                $manifestVersion = [Management.Automation.SemanticVersion]"$manifestVersion-$($fullInfo.PrivateData.PSData.Prerelease)"
+                $prereleaseTag = ([string]$fullInfo.PrivateData.PSData.Prerelease).TrimStart('-')
+                if ($null -ne ('System.Management.Automation.SemanticVersion' -as [type])) {
+                    $manifestVersion = [System.Management.Automation.SemanticVersion]"$manifestVersion-$prereleaseTag"
+                } else {
+                    $manifestVersion = "$manifestVersion-$prereleaseTag"
+                }
             }
 
             [PSCustomObject][ordered]@{
@@ -646,7 +886,15 @@ function Get-InstalledModuleFast {
     $modulesProcessed = @{}
 
     $allModules |
-    Sort-Object -Property Name, @{Expression = 'Version'; Descending = $true } |
+    Sort-Object -Property @(
+        @{ Expression = 'Name'; Descending = $false }
+        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Major }; Descending = $true }
+        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Minor }; Descending = $true }
+        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Patch }; Descending = $true }
+        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Revision }; Descending = $true }
+        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).IsStable }; Descending = $true }
+        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).PrereleaseSortKey }; Descending = $true }
+    ) |
     ForEach-Object {
         if ($All) { return $_ }
         if (-not $modulesProcessed.($_.Name)) {
@@ -657,6 +905,7 @@ function Get-InstalledModuleFast {
 }
 
 function Update-Modules {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Preserves documented Update-Modules command name')]
     [CmdletBinding(SupportsShouldProcess)]
     param (
         [switch]$AllowPrerelease,
@@ -677,7 +926,7 @@ function Update-Modules {
     Write-Host ("{0} modules found." -f $CurrentModules.Count) -ForegroundColor Gray
     Write-Host ("Checking for latest {0} versions ..." -f $(if ($AllowPrerelease) { "prerelease" } else { "production" })) -ForegroundColor Green
 
-    $DiscoveryResults = $CurrentModules | ForEach-Object -Parallel {
+    $rawDiscoveryResults = $CurrentModules | ForEach-Object -Parallel {
         $Module = $_
         $AllowPrerelease = $using:AllowPrerelease
 
@@ -695,13 +944,28 @@ function Update-Modules {
             [PSCustomObject]@{
                 Name           = $Module.Name
                 CurrentVersion = $Module.Version
-                LatestVersion  = $latest.Version
-                NeedsUpdate    = ($latest.Version -and $Module.Version -and ([version]$latest.Version -gt [version]$Module.Version))
+                LatestVersion  = if ($latest) { $latest.Version } else { $null }
             }
         } catch {
             Write-Warning ("{0}: {1}" -f $Module.Name, $_.Exception.Message)
         }
     } -ThrottleLimit $ThrottleLimit
+
+    $DiscoveryResults = foreach ($entry in @($rawDiscoveryResults)) {
+        if (-not $entry) { continue }
+        $needsUpdate = (
+            $null -ne $entry.LatestVersion -and
+            $null -ne $entry.CurrentVersion -and
+            (Compare-VersionSafe -Left $entry.LatestVersion -Right $entry.CurrentVersion) -gt 0
+        )
+
+        [PSCustomObject]@{
+            Name           = $entry.Name
+            CurrentVersion = $entry.CurrentVersion
+            LatestVersion  = $entry.LatestVersion
+            NeedsUpdate    = $needsUpdate
+        }
+    }
 
     $DiscoveryResults | Where-Object { -not $_.NeedsUpdate } | ForEach-Object {
         Write-Host ("{0} is up to date (version {1})" -f $_.Name, $_.CurrentVersion) -ForegroundColor Cyan
@@ -722,7 +986,15 @@ function Update-Modules {
                 Update-Module -Name $Module.Name -AllowPrerelease:$AllowPrerelease -Force -ErrorAction Stop
                 Write-Host ("Updated {0} from version {1} to {2}" -f $Module.Name, $Module.CurrentVersion, $Module.LatestVersion) -ForegroundColor Yellow
 
-                $allVersions = Get-InstalledModule -Name $Module.Name -AllVersions | Sort-Object PublishedDate -Descending
+                $allVersions = @(Get-InstalledModule -Name $Module.Name -AllVersions |
+                    Sort-Object -Property @(
+                        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Major }; Descending = $true }
+                        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Minor }; Descending = $true }
+                        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Patch }; Descending = $true }
+                        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).Revision }; Descending = $true }
+                        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).IsStable }; Descending = $true }
+                        @{ Expression = { (ConvertTo-VersionInfo -Version $_.Version).PrereleaseSortKey }; Descending = $true }
+                    ))
                 foreach ($version in $allVersions | Select-Object -Skip 1) {
                     try {
                         Uninstall-Module -Name $Module.Name -RequiredVersion $version.Version -Force -ErrorAction Stop
@@ -744,7 +1016,7 @@ function Update-Modules {
 }
 
 # PSReadLine Configuration
-if ($IsWindows) {
+if ($script:IsWindowsPlatform) {
     try { Import-Module PSReadLine }
     catch {
         Write-Warning "$_"
@@ -803,8 +1075,12 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
         $psrl = (Get-Module PSReadLine).Version
         $source = if ($psrl -ge [Version]'2.1') { 'HistoryAndPlugin' } else { 'History' }
         $predictionOptions = @{ PredictionSource = $source }
-        if ([Console]::WindowWidth -ge 50 -and [Console]::WindowHeight -ge 5) {
-            $predictionOptions.PredictionViewStyle = 'ListView'
+        try {
+            if (-not [Console]::IsOutputRedirected -and [Console]::WindowWidth -ge 50 -and [Console]::WindowHeight -ge 5) {
+                $predictionOptions.PredictionViewStyle = 'ListView'
+            }
+        } catch {
+            Write-Verbose "Skipping ListView prediction style in non-interactive console: $($_.Exception.Message)"
         }
         Set-PSReadLineOption @predictionOptions
     }
@@ -847,13 +1123,22 @@ if (Get-Command dotnet -ErrorAction SilentlyContinue) {
 }
 
 function Get-Theme {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingInvokeExpression', '', Justification = 'Oh My Posh init outputs a PowerShell script intended for Invoke-Expression')]
+    [CmdletBinding()]
+    param()
+
     $ohMyPosh = Get-Command -Name "oh-my-posh" -ErrorAction SilentlyContinue
     if (-not $ohMyPosh) {
         Write-Warning "Oh My Posh not found. Skipping theme initialization."
         return
     }
 
-    & $ohMyPosh.Source init pwsh --config $OhMyPoshTheme | Invoke-Expression
+    $initScript = & $ohMyPosh.Source init pwsh --config $OhMyPoshTheme | Out-String
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($initScript)) {
+        Invoke-Expression $initScript
+    }
 }
 
-Get-Theme
+if (-not $script:LightMode) {
+    Get-Theme
+}

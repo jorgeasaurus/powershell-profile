@@ -1,17 +1,14 @@
-
 *.zip
 *.ttf
 oldprofile.ps1
 CLAUDE.md
 ENTERPRISE_REVIEW.md
 
-
-#Ignore vscode AI rules
-.github\instructions\codacy.instructions.md
+# Ignore VS Code AI rules
+.github/instructions/codacy.instructions.md
 CODE_REVIEW_Profile.md
 Microsoft.PowerShell_profile.ps1.*
 setup.ps1.*
 AGENTS.md
 tasks/todo.md
-.gitignore
 tasks/lessons.md

@@ -4,13 +4,7 @@ Cross-platform PowerShell profile for Windows and macOS. Startup stays focused o
 
 ## Install
 
-Run in an elevated PowerShell session on Windows:
-
-```powershell
-irm "https://github.com/jorgeasaurus/powershell-profile/raw/main/setup.ps1" | iex
-```
-
-Manual install:
+Recommended (clone, inspect, and run locally from an elevated PowerShell session on Windows):
 
 ```powershell
 git clone https://github.com/jorgeasaurus/powershell-profile.git
@@ -18,7 +12,7 @@ cd powershell-profile
 .\setup.ps1
 ```
 
-The installer sets up PowerShell 7 when needed, Oh My Posh, CaskaydiaCove Nerd Font, Terminal-Icons, the profile file, and Windows Terminal defaults on Windows.
+The installer sets up PowerShell 7 when needed, Oh My Posh, the local `starbase.omp.json` theme, CaskaydiaCove Nerd Font, Terminal-Icons, the profile file, and Windows Terminal defaults on Windows.
 
 ## Configuration
 
@@ -35,7 +29,15 @@ Set light mode for scripts or constrained shells:
 $env:PROFILE_LIGHT = "1"
 ```
 
-Light mode skips startup update checks and module imports.
+Light mode skips startup update checks, module imports, and Oh My Posh theme initialization.
+
+Automatic startup update checks are opt-in to avoid silently overwriting `$PROFILE` on startup. To enable periodic startup checks, set:
+
+```powershell
+$env:PROFILE_AUTO_UPDATE = "1"
+```
+
+You can always run `Update-Profile` or `Update-PowerShell` manually at any time.
 
 ## Claude Code status line
 
