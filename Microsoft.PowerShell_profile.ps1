@@ -1072,17 +1072,19 @@ if (Get-Command Set-PSReadLineOption -ErrorAction SilentlyContinue) {
     }
 
     if ((Get-Command Set-PSReadLineOption).Parameters.ContainsKey('PredictionSource')) {
-        $psrl = (Get-Module PSReadLine).Version
-        $source = if ($psrl -ge [Version]'2.1') { 'HistoryAndPlugin' } else { 'History' }
-        $predictionOptions = @{ PredictionSource = $source }
         try {
-            if (-not [Console]::IsOutputRedirected -and [Console]::WindowWidth -ge 50 -and [Console]::WindowHeight -ge 5) {
-                $predictionOptions.PredictionViewStyle = 'ListView'
+            if (-not [Console]::IsOutputRedirected) {
+                $psrl = (Get-Module PSReadLine).Version
+                $source = if ($psrl -ge [Version]'2.1') { 'HistoryAndPlugin' } else { 'History' }
+                $predictionOptions = @{ PredictionSource = $source }
+                if ([Console]::WindowWidth -ge 50 -and [Console]::WindowHeight -ge 5) {
+                    $predictionOptions.PredictionViewStyle = 'ListView'
+                }
+                Set-PSReadLineOption @predictionOptions
             }
         } catch {
-            Write-Verbose "Skipping ListView prediction style in non-interactive console: $($_.Exception.Message)"
+            Write-Verbose "Skipping PSReadLine prediction options in non-interactive console: $($_.Exception.Message)"
         }
-        Set-PSReadLineOption @predictionOptions
     }
 
     Set-PSReadLineOption -MaximumHistoryCount 10000
