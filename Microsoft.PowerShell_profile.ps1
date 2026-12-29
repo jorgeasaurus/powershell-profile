@@ -127,9 +127,22 @@ if ($script:IsWindowsPlatform) {
         }
 
         try {
-            & powershell.exe -NoProfile -Command 'winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 }' | Out-Host
-            if ($LASTEXITCODE -ne 0) {
-                throw "winget exited with code $LASTEXITCODE."
+            $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+            $startInfo.FileName = 'powershell.exe'
+            $startInfo.Arguments = '-NoProfile -Command "winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 }"'
+            $startInfo.UseShellExecute = $false
+
+            $process = [System.Diagnostics.Process]::Start($startInfo)
+            if ($null -eq $process) {
+                throw "Failed to start powershell.exe."
+            }
+            try {
+                $process.WaitForExit()
+                if ($process.ExitCode -ne 0) {
+                    throw "winget exited with code $($process.ExitCode)."
+                }
+            } finally {
+                $process.Dispose()
             }
             return $true
         } catch {
@@ -233,14 +246,24 @@ if ($script:IsMacOSPlatform) {
         }
 
         try {
-            & brew update | Out-Host
-            if ($LASTEXITCODE -ne 0) {
-                throw "brew update exited with code $LASTEXITCODE."
-            }
+            foreach ($brewArgs in @('update', 'upgrade powershell --cask')) {
+                $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+                $startInfo.FileName = 'brew'
+                $startInfo.Arguments = $brewArgs
+                $startInfo.UseShellExecute = $false
 
-            & brew upgrade powershell --cask | Out-Host
-            if ($LASTEXITCODE -ne 0) {
-                throw "brew upgrade exited with code $LASTEXITCODE."
+                $process = [System.Diagnostics.Process]::Start($startInfo)
+                if ($null -eq $process) {
+                    throw "Failed to start brew $brewArgs."
+                }
+                try {
+                    $process.WaitForExit()
+                    if ($process.ExitCode -ne 0) {
+                        throw "brew $brewArgs exited with code $($process.ExitCode)."
+                    }
+                } finally {
+                    $process.Dispose()
+                }
             }
 
             return $true
