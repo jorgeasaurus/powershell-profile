@@ -117,16 +117,24 @@ if (-not $script:LightMode) {
 # Windows-specific functions
 if ($script:IsWindowsPlatform) {
     function Invoke-WindowsPowerShellUpgrade {
+        [CmdletBinding()]
+        [OutputType([bool])]
+        param()
+
         if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
             Write-Warning "WinGet is not installed or not on PATH. Please upgrade PowerShell manually."
             return $false
         }
 
         try {
-            Start-Process powershell.exe -ArgumentList "-NoProfile -Command winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements" -Wait -NoNewWindow
+            $process = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -Command "winget upgrade Microsoft.PowerShell --accept-source-agreements --accept-package-agreements; exit $LASTEXITCODE"' -Wait -NoNewWindow -PassThru
+            if ($null -eq $process -or $process.ExitCode -ne 0) {
+                $exitCode = if ($null -ne $process) { $process.ExitCode } else { 'unknown' }
+                throw "winget exited with code $exitCode."
+            }
             return $true
         } catch {
-            Write-Error "Failed to trigger PowerShell update via winget: $_"
+            Write-Error "Failed to update PowerShell via winget: $_"
             return $false
         }
     }
@@ -216,14 +224,26 @@ if ($script:IsWindowsPlatform) {
 # macOS-specific functions
 if ($script:IsMacOSPlatform) {
     function Invoke-MacPowerShellUpgrade {
+        [CmdletBinding()]
+        [OutputType([bool])]
+        param()
+
         if (-not (Get-Command brew -ErrorAction SilentlyContinue)) {
-            Write-Warning "Homebrew is not installed. Please install Homebrew first: /bin/bash -c '$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)'"
+            Write-Warning 'Homebrew is not installed. Please install Homebrew first: /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
             return $false
         }
 
         try {
-            brew update
-            brew upgrade powershell --cask
+            & brew update | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                throw "brew update exited with code $LASTEXITCODE."
+            }
+
+            & brew upgrade powershell --cask | Out-Host
+            if ($LASTEXITCODE -ne 0) {
+                throw "brew upgrade exited with code $LASTEXITCODE."
+            }
+
             return $true
         } catch {
             Write-Error "Failed to update PowerShell via Homebrew: $_"
@@ -490,7 +510,7 @@ function Save-UpdateTimestamp {
     if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
         New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
     }
-    (Get-Date -Format 'yyyy-MM-dd') | Out-File -FilePath $TimeFilePath -Force
+    (Get-Date).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) | Out-File -LiteralPath $TimeFilePath -Encoding utf8 -Force
 }
 
 function Update-PowerShell {
@@ -526,22 +546,37 @@ function Update-PowerShell {
         }
 
         if ($updateNeeded) {
-            Write-Host "Updating PowerShell..." -ForegroundColor Yellow
             $updated = $false
             if ($PSCmdlet.ShouldProcess("PowerShell $currentVersion", "Update to $latestVersion")) {
                 if ($script:IsWindowsPlatform) {
-                    $updated = Invoke-WindowsPowerShellUpgrade
+                    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+                        Write-Warning "WinGet is not installed or not on PATH. Please upgrade PowerShell manually."
+                        $succeeded = $true
+                    } else {
+                        Write-Host "Updating PowerShell..." -ForegroundColor Yellow
+                        $updated = Invoke-WindowsPowerShellUpgrade
+                        $succeeded = $updated
+                    }
                 } elseif ($script:IsMacOSPlatform) {
-                    $updated = Invoke-MacPowerShellUpgrade
+                    if (-not (Get-Command brew -ErrorAction SilentlyContinue)) {
+                        Write-Warning 'Homebrew is not installed. Please install Homebrew first: /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+                        $succeeded = $true
+                    } else {
+                        Write-Host "Updating PowerShell..." -ForegroundColor Yellow
+                        $updated = Invoke-MacPowerShellUpgrade
+                        $succeeded = $updated
+                    }
                 } else {
                     Write-Warning "Automatic PowerShell updates are not supported on this operating system."
+                    $succeeded = $true
                 }
+            } else {
+                $succeeded = $true
             }
 
             if ($updated) {
                 Write-Host "PowerShell has been updated. Please restart your shell to reflect changes" -ForegroundColor Magenta
             }
-            $succeeded = $updated
         } else {
             Write-Host "Your PowerShell is up to date." -ForegroundColor Green
             $succeeded = $true
